@@ -557,7 +557,9 @@ def _match_dataframe(data):
     df = pd.DataFrame(data)
     if df.empty:
         return None
-    df['kick_off'] = pd.to_datetime(df['match_date'] + ' ' + df['kick_off'])
+    # str.cat rather than '+' as an all-null kick_off column has object dtype,
+    # which pandas 3 refuses to add to a str column. Missing kick-offs become NaT.
+    df['kick_off'] = pd.to_datetime(df['match_date'].str.cat(df['kick_off'], sep=' '))
     date_cols = ['match_date', 'last_updated', 'last_updated_360',
                  'home_team_managers_dob', 'away_team_managers_dob']
     for date in date_cols:
