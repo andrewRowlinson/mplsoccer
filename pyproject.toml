@@ -49,6 +49,11 @@ Source = "https://github.com/andrewRowlinson/mplsoccer"
 [tool.hatch.version]
 path = "mplsoccer/__about__.py"
 
+# Explicit allowlist so stray files in the working tree never end up in the sdist.
+[tool.hatch.build.targets.sdist]
+only-include = ["mplsoccer", "tests", "examples", "docs",
+                "CHANGELOG.md", "LICENSE", "README.md", ".readthedocs.yml", ".pylintrc"]
+
 [tool.hatch.envs.default]
 installer = "uv"
 dependencies = [
