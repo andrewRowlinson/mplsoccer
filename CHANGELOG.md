@@ -1,3 +1,11 @@
+:rocket: Version 1.8.2
+----------------------
+
+### Fixes
+* Fixed ``Sbopen().match()`` and ``Sblocal().match()`` raising a ``TypeError`` \
+on pandas 3 when every match in the season has a null ``kick_off`` \
+(e.g. the 2004/05 Champions League). Missing kick-offs are now ``NaT`` (#128).
+
 :rocket: Version 1.8.1
 ----------------------
 
