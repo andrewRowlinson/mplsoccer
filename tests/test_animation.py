@@ -18,6 +18,7 @@ from mplsoccer import (Pitch, VerticalPitch, animate, AnimationScatter,
                        AnimationLines, AnimationPolygon, AnimationHull,
                        GifWriter, arrowhead_marker, halfcircle_marker)
 from mplsoccer.animation import Frames
+from mplsoccer.soccer.dimensions import valid, size_varies
 
 N_FRAMES, N_ENT = 12, 4
 IDS = [f'p{e}' for e in range(N_ENT)]
@@ -266,6 +267,77 @@ def test_layers_draw_what_the_static_pitch_draws(layer, static, tolerance,
         expected, ax = pitch.draw()
         static(pitch, ax, clip, i)
         assert np.abs(_blocks(fig) - _blocks(expected)).max() < tolerance
+
+
+# ------------------------------------------------ the same call on every pitch
+
+@pytest.mark.parametrize('cls', [Pitch, VerticalPitch])
+@pytest.mark.parametrize('pitch_type', valid)
+def test_surface_covers_the_whole_pitch_by_default(pitch_type, cls, df):
+    size = {'pitch_length': 105, 'pitch_width': 68}
+    pitch = cls(pitch_type, **(size if pitch_type in size_varies else {}))
+    fig, anim = animate(pitch, df, frame='frame', ids='player',
+                        layers=[AnimationSurface(GRIDS, vmin=0, vmax=1)])
+    anim._draw_frame(3)
+    expected, ax = pitch.draw()
+    pitch.pcolormesh(GRIDS[3], vmin=0, vmax=1, zorder=0.7, ax=ax)
+    assert np.abs(_blocks(fig) - _blocks(expected)).max() < CLOSE
+
+
+# what a user works out from the x and y of the players in one frame
+
+def _triangle(x, y, dim):
+    return [np.column_stack([x, y])[:3]]
+
+
+def _ids_of_the_front_three(x, y, dim):
+    return [[IDS[k] for k in np.argsort(-x)[:3]]]
+
+
+def _distance_from_p1(x, y, dim):
+    xmin, xmax, ymin, ymax = dim.pitch_extent
+    grid_x, grid_y = np.meshgrid(np.linspace(xmin, xmax, 12),
+                                 np.linspace(ymin, ymax, 8))
+    return np.hypot(grid_x - x[1], grid_y - y[1])
+
+
+def _x_of_p1(x, y, dim):
+    return x[1]
+
+
+def _text_about_p1(x, y, dim):
+    return f'{dim.right - x[1]:.1f} from the goal line'
+
+
+@pytest.mark.parametrize('pitch', [Pitch('opta'), VerticalPitch()],
+                         ids=['wide', 'vertical'])
+@pytest.mark.parametrize('layer, work_out', [
+    (lambda function: AnimationLines(segments=function, lw=5), _triangle),
+    (lambda function: AnimationLines(groups=function, lw=5),
+     _ids_of_the_front_three),
+    (AnimationPolygon, _triangle),
+    (AnimationSurface, _distance_from_p1),
+    (lambda function: AnimationFollow(function, width=50), _x_of_p1),
+    (AnimationScoreboard, _text_about_p1)],
+    ids=['segments', 'groups', 'polygon', 'surface', 'camera', 'text'])
+def test_functions_get_the_coordinates_of_the_data(layer, work_out, pitch):
+    clip = _clip()
+    table = clip.pivot(index='frame', columns='player')
+
+    def from_frames(frames, i):
+        return work_out(*frames.xy[i].T, frames.pitch.dim)
+
+    def from_the_data(frames, i):
+        return work_out(table['x'].loc[i].to_numpy(),
+                        table['y'].loc[i].to_numpy(), pitch.dim)
+
+    pictures = []
+    for function in (from_frames, from_the_data):
+        fig, anim = animate(pitch, clip, frame='frame', ids='player',
+                            layers=[layer(function)])
+        anim._draw_frame(2)
+        pictures.append(_blocks(fig))
+    assert np.array_equal(*pictures)
 
 
 # ---------------------------------------------------------------- the layers

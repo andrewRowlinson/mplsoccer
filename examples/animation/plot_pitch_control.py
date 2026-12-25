@@ -70,7 +70,11 @@ def time_to_intercept(xy, uv, points, reaction=0.7, vmax=5.0):
     seconds = speed * turn / np.pi + reaction + run / vmax
     return np.nanmin(seconds, axis=-1)               # fastest player
 
-gx, gy = np.meshgrid(np.linspace(-52.5, 52.5, 84), np.linspace(-34, 34, 54))
+
+pitch = Pitch(pitch_type='skillcorner', pitch_length=105, pitch_width=68,
+              goal_type='line', line_color='0.3')
+xmin, xmax, ymin, ymax = pitch.dim.pitch_extent
+gx, gy = np.meshgrid(np.linspace(xmin, xmax, 84), np.linspace(ymin, ymax, 54))
 points = np.stack([gx, gy], axis=-1)
 home_xy, home_uv = team_arrays(home)
 away_xy, away_uv = team_arrays(away)
@@ -79,15 +83,13 @@ control = np.stack([time_to_intercept(home_xy[i], home_uv[i], points)
                     for i in range(len(home_xy))])
 
 ##############################################################################
-# Keep the values smooth and band with ``BoundaryNorm`` — banding the
-# data itself would show the compute grid's staircase.
-pitch = Pitch(pitch_type='skillcorner', pitch_length=105, pitch_width=68,
-              goal_type='line', line_color='0.3')
+# The surface covers the whole pitch unless you pass an ``extent``. Keep
+# the values smooth and band with ``BoundaryNorm`` — banding the data
+# itself would show the compute grid's staircase.
 fig, anim = animate(pitch, clip, frame='frame_id', x='x', y='y',
                     ids='player_id',
                     layers=[AnimationSurface(
-                                values=control, extent=(-52.5, 52.5, -34, 34),
-                                cmap='RdBu',
+                                values=control, cmap='RdBu',
                                 norm=BoundaryNorm(np.linspace(-1, 1, 11),
                                                   256, extend='both'),
                                 alpha=0.5, zorder=0.7,

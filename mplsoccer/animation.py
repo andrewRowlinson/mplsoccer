@@ -194,28 +194,26 @@ class Frames:
     Attributes
     ----------
     xy : ndarray, shape (n_frames, n_entities, 2)
-        Positions in the drawn axes' coordinates: on a vertical pitch x
-        and y are already swapped (see ``swapped``). NaN where an entity
-        has no row in a frame.
+        Positions in the data's own coordinates, on a vertical pitch too.
+        NaN where an entity has no row in a frame.
     frame_index : ndarray, shape (n_frames,)
         The source frame key of each frame position, in play order
         (sorted; tuples for a composite ``frame=`` key, and pandas
         Timestamps or Timedeltas for times).
     entity_index : ndarray, shape (n_entities,)
         The entity id of each entity position, sorted.
-    swapped : bool
-        Whether the pitch is vertical, i.e. ``xy`` is (provider y,
-        provider x). Geometry a callable returns to a layer is always in
-        provider coordinates: the layer swaps it itself.
+    pitch : Pitch or VerticalPitch
+        The pitch given to animate, e.g. ``pitch.dim.right`` for a goal
+        line. The layers swap x and y with it when they draw.
     """
 
     def __init__(self, xy, attrs, entity_index, frame_index, source=None,
-                 codes=None, swapped=False):
+                 codes=None, pitch=None):
         self.xy = xy
         self.attrs = attrs                # name -> (n_entities,) array
         self.entity_index = entity_index
         self.frame_index = frame_index
-        self.swapped = swapped
+        self.pitch = pitch
         self.channels = {}                # name -> (n_frames, n_entities)
         # the source dataframe and each row's (frame, entity) position, so
         # channel columns can be read lazily: a layer names the column and
@@ -225,7 +223,7 @@ class Frames:
         self._codes = codes
 
     @classmethod
-    def from_columns(cls, data, frame, x, y, ids=None, attrs=None):
+    def from_columns(cls, data, frame, x, y, ids=None, attrs=None, pitch=None):
         if len(data) == 0:
             raise ValueError('data has no rows.')
         f_index, f_codes = _frame_keys(data, frame)
@@ -238,7 +236,8 @@ class Frames:
                        _scatter(data[y], codes, f_index.size, e_index.size)],
                       axis=-1)
         out_attrs = _entity_attrs(data, attrs, e_index, e_codes)
-        return cls(xy, out_attrs, e_index, f_index, source=data, codes=codes)
+        return cls(xy, out_attrs, e_index, f_index, source=data, codes=codes,
+                   pitch=pitch)
 
     def select(self, ids):
         """The entity positions of a layer's ids=, in the order given, so
@@ -264,8 +263,11 @@ class Frames:
         return np.sort(sel[sel >= 0]) if unordered else sel
 
     def positions(self, sel):
-        """The (n_frames, n_selected, 2) positions of a subset."""
-        return _pick(self.xy, sel)
+        """The (n_frames, n_selected, 2) positions of a subset as they are
+        drawn: with x and y swapped on a vertical pitch."""
+        xy = _pick(self.xy, sel)
+        return np.stack(
+            self.pitch._reverse_if_vertical(xy[..., 0], xy[..., 1]), axis=-1)
 
     def attr(self, name, sel):
         """Attr values for a subset, or None if the column wasn't passed."""
@@ -387,13 +389,13 @@ def _entity_colors(rgba, n, name):
     return _per_entity(list(rgba) or ['none'], n, name)
 
 
-def _facing(degrees_clockwise, swapped):
+def _facing(degrees_clockwise, vertical):
     """The screen angle (radians anticlockwise from +x) of a marker
     facing ``degrees_clockwise`` from the direction of play: the rule
     of the static ``scatter_rotation`` (0 is to the right on a
     horizontal pitch and up on a vertical one)."""
     angle = -np.radians(degrees_clockwise)
-    return angle + np.pi / 2 if swapped else angle
+    return angle + np.pi / 2 if vertical else angle
 
 
 class _Mapped:
@@ -599,7 +601,7 @@ class AnimationScatter:
                 to_rgba_array(labelcolor, self._styled.get_alpha()),
                 self._n, 'labelcolor')
         if self._angles is not None:
-            self._screen = _facing(self._angles, frames.swapped)
+            self._screen = _facing(self._angles, frames.pitch.vertical)
         faces, edges = self._colors(0)
         self.collection = PathCollection(
             self._paths(0), sizes=self._sizes(0), facecolors=faces,
@@ -765,8 +767,7 @@ class AnimationLines:
         not anchored to entities). A separate argument because entity
         ids are often numeric, so ``[11, 12]`` cannot disambiguate "two
         players" from "a point". Coordinates are in the data's own
-        system (never read them back from ``frames.xy``, which is
-        already swapped on a vertical pitch); the layer swaps them.
+        system, on a vertical pitch too.
     ax : matplotlib.axes.Axes, optional
         Draw on this axes instead of the one animate draws on — for
         several pitches in one figure (see ``animate(ax=)``).
@@ -830,12 +831,10 @@ class AnimationLines:
             groups = _per_frame(self.groups, frames, i, [])
             segs += [frames.xy[i, self._rows(grp)] for grp in groups]
         if self.segments is not None:
-            supplied = _vertex_lists(
+            segs += _vertex_lists(
                 _per_frame(self.segments, frames, i, []), 'segments=')
-            if frames.swapped:
-                supplied = [v[:, ::-1] for v in supplied]
-            segs += supplied
-        return segs
+        return [frames.pitch._reverse_vertices_if_vertical(seg)
+                for seg in segs]
 
     def _segments(self, frames, i):
         if self._cache is not None:
@@ -862,10 +861,10 @@ class AnimationSurface:
         is the row at ``ymin`` of the extent (``np.meshgrid`` order,
         drawn with ``origin='lower'``). Masked and NaN cells are not
         drawn.
-    extent : tuple
+    extent : tuple, optional
         (xmin, xmax, ymin, ymax) of the grid in the data's own
-        coordinates; on a vertical pitch the layer transposes the stack
-        and swaps the extent itself.
+        coordinates, on a vertical pitch too. None covers the whole
+        pitch, as in ``pitch.pcolormesh``.
     ax : matplotlib.axes.Axes, optional
         Draw on this axes instead of the one animate draws on — for
         several pitches in one figure (see ``animate(ax=)``).
@@ -882,11 +881,10 @@ class AnimationSurface:
 
     Examples
     --------
-    >>> AnimationSurface(values=control, extent=(-52.5, 52.5, -34, 34),
-    ...                  cmap='RdBu', alpha=0.5)
+    >>> AnimationSurface(values=control, cmap='RdBu', alpha=0.5)
     """
 
-    def __init__(self, values, extent, ax=None, **kwargs):
+    def __init__(self, values, extent=None, ax=None, **kwargs):
         self.values = values
         self.extent = extent
         self.ax = ax
@@ -903,13 +901,15 @@ class AnimationSurface:
             raise ValueError(
                 f'values must have shape (n_frames, ny, nx) with n_frames='
                 f'{frames.n_frames}; got {self._vals.shape}.')
-        # values/extent arrive in provider data space; on a vertical
-        # pitch the block is flipped, so the image flips with it
         self._extent = self.extent
-        if frames.swapped:
+        if self._extent is None:
+            self._extent = frames.pitch.dim.pitch_extent
+        # the rows of an image go up the screen: along y on a horizontal
+        # pitch, but along x on a vertical one
+        if frames.pitch.vertical:
             self._vals = self._vals.transpose(0, 2, 1)
-            e = self.extent
-            self._extent = (e[2], e[3], e[0], e[1])
+            xmin, xmax, ymin, ymax = self._extent
+            self._extent = (ymin, ymax, xmin, xmax)
         self._kwargs = dict(self.kwargs)
         self._mapped = _Mapped(self._vals, **_pop_cmap_kwargs(self._kwargs))
 
@@ -973,9 +973,7 @@ class AnimationArrows:
         self._xy = frames.positions(sel)
         U = frames.channel(self.u, sel)
         V = frames.channel(self.v, sel)
-        if frames.swapped:                   # reflection across y = x
-            U, V = V, U
-        self._uv = np.stack([U, V], axis=-1)
+        self._uv = np.stack(frames.pitch._reverse_if_vertical(U, V), axis=-1)
 
     def setup(self, ax, frames):
         xy = self._xy[0]
@@ -1205,7 +1203,7 @@ class AnimationFollow:
 
     def setup(self, ax, frames):
         self._ax = ax
-        self._vertical = frames.swapped
+        self._vertical = frames.pitch.vertical
         lims = ax.get_ylim() if self._vertical else ax.get_xlim()
         self._sign = 1 if lims[1] > lims[0] else -1
         self.update(0, frames)
@@ -1346,8 +1344,7 @@ class AnimationPolygon:
 
     One matplotlib PolyCollection. Frames with no entry (or None) draw
     nothing (replays and close-ups have no projection). Geometry is in
-    the data's own coordinates (never read it back from ``frames.xy``,
-    which is already swapped on a vertical pitch); the layer swaps it.
+    the data's own coordinates, on a vertical pitch too.
 
     Parameters
     ----------
@@ -1383,9 +1380,7 @@ class AnimationPolygon:
 
     def _resolve(self, frames, i):
         verts = _vertex_lists(_per_frame(self.polys, frames, i, []), 'polys=')
-        if frames.swapped:
-            verts = [v[:, ::-1] for v in verts]
-        return verts
+        return [frames.pitch._reverse_vertices_if_vertical(v) for v in verts]
 
     def _verts(self, frames, i):
         return self._cache[i] if self._cache is not None \
@@ -1602,12 +1597,9 @@ class GifWriter(PillowWriter):
 # ---------------------------------------------------------------- driver
 
 def _build(pitch, data, frame, layers, x, y, ids, label, draw_kws, ax):
-    """Shared setup for animate: ingest, flip, draw, set up the layers."""
+    """Shared setup for animate: ingest, draw, set up the layers."""
     block = Frames.from_columns(data, frame=frame, x=x, y=y, ids=ids,
-                                attrs={'label': label})
-    if pitch.vertical:                       # the ONLY pitch-aware step
-        block.xy = np.ascontiguousarray(block.xy[..., ::-1])
-        block.swapped = True
+                                attrs={'label': label}, pitch=pitch)
 
     if ax is None:
         draw_kws = dict(draw_kws or {})
@@ -1695,7 +1687,8 @@ def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
     ----------
     pitch : mplsoccer.Pitch or mplsoccer.VerticalPitch
         Draws the pitch and owns the coordinate space; use the
-        pitch_type that matches your data provider.
+        pitch_type that matches your data provider. Every layer gets it,
+        so what you pass them is the same for a vertical pitch.
     data : pandas.DataFrame
         Long-form tracking data. Extra per-frame columns (orientation,
         velocity components, is_detected, ...) need no declaring here —
@@ -1802,11 +1795,11 @@ def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
     User callables ``(frames, i)`` (lines, polygons, surfaces, the
     camera target, scoreboard text) receive the 0-based frame position
     ``i`` and the ingested clip: ``frames.xy`` (n_frames, n_entities, 2)
-    positions in the drawn axes' coordinates (already swapped on a
-    vertical pitch), ``frames.frame_index`` the source frame keys in
-    play order and ``frames.entity_index`` the entity ids. Geometry a
-    callable returns is in the data's own coordinates; the layer swaps
-    it, so do not build it from ``frames.xy`` on a vertical pitch.
+    positions, ``frames.frame_index`` the source frame keys in play
+    order, ``frames.entity_index`` the entity ids and ``frames.pitch``
+    the pitch, with its dimensions in ``frames.pitch.dim``. The positions
+    and what a callable returns are both in the data's own coordinates,
+    so the same callable works on a horizontal and a vertical pitch.
 
     Examples
     --------
