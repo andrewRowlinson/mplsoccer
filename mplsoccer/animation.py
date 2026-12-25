@@ -5,16 +5,19 @@ It contains a `animate` function that takes a long-form
 dataframe and layer classes saying what to draw in each frame."""
 
 import copy
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib import transforms
 from matplotlib.animation import FuncAnimation, PillowWriter, writers
+from matplotlib.axis import Axis
 from matplotlib.cbook import normalize_kwargs
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize, to_rgba_array
 from matplotlib.path import Path
+from matplotlib.spines import Spine
 from matplotlib.text import Text
 
 from .quiver import arrows
@@ -39,11 +42,19 @@ def _label_text(value):
     return str(value)
 
 
+def _as_index(column):
+    """A dataframe column as a pandas Index. A Polars column goes through a
+    list, as the numpy array that pandas would read has lost its time zone."""
+    if not isinstance(column, pd.Series) and hasattr(column, 'to_list'):
+        column = column.to_list()
+    return pd.Index(column)
+
+
 def _frame_keys(data, frame):
     """Each row's frame: the sorted source keys and the row's position in
     them. A list of columns is a composite key whose keys are tuples."""
     columns = frame if isinstance(frame, (list, tuple)) else [frame]
-    keys = [pd.Index(data[column]) for column in columns]
+    keys = [_as_index(data[column]) for column in columns]
     # checked per column, because factorize accepts a composite key with
     # one part missing
     if any(key.hasnans for key in keys):
@@ -63,16 +74,26 @@ def _frame_keys(data, frame):
     return f_index, codes
 
 
-def _play_starts(frame_index):
+def _play_starts(frame_index, length):
     """The position of the first frame of each frame's play. The last
     column of a composite key numbers the frames and the columns before it
-    name the play (or period, or match); a single column is one play."""
-    starts = np.zeros(len(frame_index), dtype=int)
-    for i in range(1, len(frame_index)):
-        key, previous = frame_index[i], frame_index[i - 1]
-        same_play = not isinstance(key, tuple) or key[:-1] == previous[:-1]
-        starts[i] = starts[i - 1] if same_play else i
-    return starts
+    name the play (or period, or match). Numbers that jump by ``length``
+    frames or more start a play too: clips cut from the same match."""
+    composite = isinstance(frame_index[0], tuple)
+    is_start = np.zeros(len(frame_index), dtype=bool)
+    if composite:
+        is_start[1:] = [key[:-1] != previous[:-1] for key, previous
+                        in zip(frame_index[1:], frame_index[:-1])]
+    # through a list, so that numbers in an object column count as numbers
+    numbers = pd.Index([key[-1] if composite else key for key in frame_index])
+    if numbers.dtype.kind in 'iufmM':          # numbers and times, not text
+        steps = pd.Series(numbers).diff()
+        within = steps[~is_start].dropna()
+        if len(within):
+            usual = within.median()            # 10 for every tenth frame
+            is_start |= (steps >= usual * length).to_numpy()
+    return np.maximum.accumulate(
+        np.where(is_start, np.arange(len(frame_index)), 0))
 
 
 def _entities_by_row_order(f_index, f_codes):
@@ -103,7 +124,8 @@ def _entities_by_id(ids, f_codes):
         # drawn at the position of the row without an id
         raise ValueError(
             f'{n_missing} rows have no id in ids={ids.name!r}. Give them one '
-            f"first, e.g. data[{ids.name!r}].fillna('ball'), or drop them.")
+            f"first, e.g. data[{ids.name!r}].astype(object).fillna('ball') "
+            "(in Polars .cast(pl.String).fill_null('ball')), or drop them.")
     pairs = f_codes.astype(np.int64) * e_index.size + e_codes
     n_dup = pairs.size - np.unique(pairs).size
     if n_dup:
@@ -117,9 +139,23 @@ def _entities_by_id(ids, f_codes):
 def _scatter(column, codes, n_frames, n_entities):
     """A column as an (n_frames, n_entities) grid, NaN where an entity
     has no row in a frame."""
+    if isinstance(column, pd.Series):
+        # np.asarray does not take the pd.NA of a nullable column before
+        # pandas 2.2
+        values = column.to_numpy(dtype=float, na_value=np.nan)
+    else:
+        values = np.asarray(column, dtype=float)
     grid = np.full((n_frames, n_entities), np.nan)
-    grid[codes] = np.asarray(column, dtype=float)
+    grid[codes] = values
     return grid
+
+
+def _pick(grid, sel):
+    """The selected entities of an (n_frames, n_entities, ...) grid, with
+    NaN for the -1 of an id that is not in the data."""
+    picked = grid[:, sel]                      # a copy
+    picked[:, sel < 0] = np.nan
+    return picked
 
 
 def _entity_attrs(data, attrs, e_index, e_codes):
@@ -205,14 +241,18 @@ class Frames:
         return cls(xy, out_attrs, e_index, f_index, source=data, codes=codes)
 
     def select(self, ids):
-        """Boolean mask over the entity axis for a layer's ids= subset."""
+        """The entity positions of a layer's ids=, in the order given, so
+        that a list of colours lines up with them. An id that is not in the
+        data (a squad player who stays on the bench) gives -1."""
         if ids is None:
-            return np.ones(self.entity_index.size, dtype=bool)
+            return np.arange(self.entity_index.size)
+        unordered = isinstance(ids, (set, frozenset))
         ids = list(ids) if pd.api.types.is_list_like(ids) else [ids]
-        # not np.isin, which makes an array of the ids first: that turns
-        # the numbers in a mixed list like [7, 'ball'] into strings
-        sel = pd.Index(self.entity_index).isin(ids)
-        if not sel.any():
+        # an Index and not an array, which would turn the numbers in a mixed
+        # list like [7, 'ball'] into strings. A dataframe column repeats its
+        # ids, which must not draw an entity more than once
+        sel = pd.Index(self.entity_index).get_indexer(pd.Index(ids).unique())
+        if (sel < 0).all():
             given = (f'look like {ids[0]!r} ({type(ids[0]).__name__})'
                      if ids else 'are empty')
             raise ValueError(
@@ -220,12 +260,17 @@ class Frames:
                 f'entity ids look like {self.entity_index[0]!r} '
                 f'({type(self.entity_index[0]).__name__}) but the layer\'s '
                 f'ids {given}.')
-        return sel
+        # the order of a set differs from run to run: sort it, as without ids
+        return np.sort(sel[sel >= 0]) if unordered else sel
+
+    def positions(self, sel):
+        """The (n_frames, n_selected, 2) positions of a subset."""
+        return _pick(self.xy, sel)
 
     def attr(self, name, sel):
         """Attr values for a subset, or None if the column wasn't passed."""
         if name in self.attrs:
-            return self.attrs[name][sel]
+            return np.where(sel < 0, '', self.attrs[name][sel])
         return None
 
     def channel(self, name, sel):
@@ -240,7 +285,7 @@ class Frames:
                     f'available columns: {available}')
             self.channels[name] = _scatter(self._source[name], self._codes,
                                            self.n_frames, self.entity_index.size)
-        return self.channels[name][:, sel]
+        return _pick(self.channels[name], sel)
 
     @property
     def n_frames(self):
@@ -252,17 +297,40 @@ class Frames:
 _EMPTY_PATH = Path(np.empty((0, 2)))
 
 
-def _ink_centred_glyphs(labels, prop=None):
-    """TextPath outlines at size 100, each with its measured ink box
-    centred on the origin (the TextPatch idea, points-sized downstream
-    via the collection ``sizes`` machinery)."""
+def _text_path(text, prop=None):
+    """The TextPath outline of a text at size 100. TextPath draws a line
+    break as a missing character, so the lines are stacked here: centred, and
+    as far apart as matplotlib's Text puts them."""
     from matplotlib.textpath import TextPath
+
+    def outline(line):
+        return TextPath((0, 0), line, size=100, prop=prop)
+
+    lines = text.split('\n')
+    if len(lines) == 1:
+        return outline(text)
+    lp = outline('lp').get_extents()           # what Text measures lines by
+    drop = lp.y0 - 1.2 * lp.y1
+    paths = []
+    for k, line in enumerate(lines):
+        if line.strip():
+            path = outline(line)
+            ink = path.get_extents()
+            paths.append(transforms.Affine2D().translate(
+                -(ink.x0 + ink.x1) / 2, k * drop).transform_path(path))
+    return Path.make_compound_path(*paths)
+
+
+def _ink_centred_glyphs(labels, prop=None):
+    """The outline of each label, with its measured ink box centred on the
+    origin (the TextPatch idea, points-sized downstream via the collection
+    ``sizes`` machinery)."""
     paths = []
     for lab in labels:
         if not str(lab).strip():               # no label: draw nothing
             paths.append(_EMPTY_PATH)
             continue
-        tp = TextPath((0, 0), str(lab), size=100, prop=prop)
+        tp = _text_path(str(lab), prop)
         ink = tp.get_extents()
         centre = transforms.Affine2D().translate(
             -(ink.x0 + ink.x1) / 2, -(ink.y0 + ink.y1) / 2)
@@ -297,7 +365,7 @@ def _pop_scatter_styling(kwargs):
     """Remove the kwargs that ax.scatter turns into colours, sizes and
     linewidths so the rest can be forwarded untouched."""
     keys = ('s', 'c', 'color', 'facecolor', 'edgecolor', 'linewidth',
-            'alpha', 'cmap', 'norm', 'vmin', 'vmax')
+            'alpha', 'cmap', 'norm', 'vmin', 'vmax', 'plotnonfinite')
     return {k: kwargs.pop(k) for k in keys if k in kwargs}
 
 
@@ -366,7 +434,8 @@ class AnimationScatter:
     ----------
     ids : list, optional
         Entity ids (values from animate's ``ids=`` column) this layer
-        draws. None draws every entity. Ids matching no entity raise.
+        draws, the last one on top. None draws every entity, in sorted
+        order. Ids matching no entity raise.
     label : bool, default False
         Also draw each entity's label (the animate ``label=`` column)
         upright inside its marker. Labels are interleaved into the same
@@ -390,21 +459,22 @@ class AnimationScatter:
         clockwise from +y) convert with ``dir - 90``. The default
         marker becomes mplsoccer's arrowhead (orientation needs a glyph
         with a nose — symmetric markers are 180-degree ambiguous);
-        labels stay upright. NaN rotation hides the marker for that
-        frame, like NaN positions do.
+        labels stay upright. An entity without a value in this column
+        is not drawn in that frame.
     hue : str, optional
         A per-frame column to colour each marker by, through ``cmap``/
         ``norm`` (or ``vmin``/``vmax``, fixed over the whole clip) —
         seaborn's ``hue``, so ``c``/``color`` stay literal colours.
-        Overrides them.
+        Overrides them. An entity without a value is not drawn in that
+        frame, unless ``plotnonfinite=True`` as in ``ax.scatter``.
     ax : matplotlib.axes.Axes, optional
         Draw on this axes instead of the one animate draws on — for
         several pitches in one figure (see ``animate(ax=)``).
     **kwargs
         Forwarded to the scatter/collection: ``s``, ``color``/``c``,
         ``ec``/``edgecolor``, ``lw``/``linewidth``, ``marker``,
-        ``alpha``, ``zorder``; one value, or one per entity as in
-        ``ax.scatter``. With label=True also ``fontsize`` and
+        ``alpha``, ``zorder``; one value, or one per entity in the
+        order of ``ids``. With label=True also ``fontsize`` and
         ``fontfamily``/``fontweight``/``fontstyle``/``fontproperties``.
         ``s`` may instead name a per-frame column of sizes in points
         squared. Unset styling falls back to rcParams as ``ax.scatter``
@@ -422,6 +492,11 @@ class AnimationScatter:
 
     def __init__(self, ids=None, label=False, labelcolor=None,
                  rotation=None, hue=None, ax=None, **kwargs):
+        if isinstance(label, str):
+            raise ValueError(
+                f'label= is True or False here, not {label!r}. True draws the '
+                'label of each entity, which you name in animate(label=). For '
+                'a legend use layer.collection.set_label() after animate().')
         self.ids = ids
         self.label = label
         self.labelcolor = labelcolor
@@ -444,13 +519,21 @@ class AnimationScatter:
         if self.rotation is not None:
             self._angles = frames.channel(self.rotation, self.sel)
         self._kwargs = kwargs
+        self._xy = frames.positions(self.sel)
+        # without a value to draw it by, an entity is left out together with
+        # its number, as ax.scatter leaves out the point
+        needed = [self._s, self._angles]
+        if self._hue is not None and not kwargs.get('plotnonfinite'):
+            needed.append(self._hue.values)
+        for values in needed:
+            if values is not None:
+                self._xy[~np.isfinite(values)] = np.nan
 
     def setup(self, ax, frames):
-        xy = frames.xy[0, self.sel]
-        self._n = len(xy)
+        self._n = len(self.sel)
         if self.rotation is None and not self.label:
             return self._setup_scatter(ax, frames)
-        return self._setup_paths(ax, frames, xy)
+        return self._setup_paths(ax, frames)
 
     def _scatter_at_origin(self, ax, **kwargs):
         """An ``ax.scatter`` with every marker at the origin and a hue of
@@ -478,7 +561,7 @@ class AnimationScatter:
             self.collection.set_paths(paths + [_EMPTY_PATH])
         return self.update(0, frames)
 
-    def _setup_paths(self, ax, frames, xy):
+    def _setup_paths(self, ax, frames):
         """One PathCollection with a path per entity (rotated per frame
         when rotation= is set), each followed by its label glyph when
         label=True."""
@@ -522,9 +605,11 @@ class AnimationScatter:
             self._paths(0), sizes=self._sizes(0), facecolors=faces,
             edgecolors=edges,
             linewidths=self._interleave(linewidths, [0] * self._n),
-            offsets=self._offsets(xy),
+            offsets=self._offsets(0),
             offset_transform=ax.transData,
             transform=transforms.IdentityTransform(),
+            # only read by a colorbar, as the colours are set directly
+            cmap=self._styled.cmap, norm=self._styled.norm,
             **kwargs)                          # zorder, clip_on, ... untouched
         self._mappable = False
         ax.add_collection(self.collection, autolim=False)
@@ -536,25 +621,19 @@ class AnimationScatter:
             return list(values)
         return [v for pair in zip(values, glyph_values) for v in pair]
 
-    def _offsets(self, xy):
-        return np.repeat(xy, 2, axis=0) if self._glyphs is not None else xy
+    def _offsets(self, i):
+        return self._interleave(self._xy[i], self._xy[i])
 
     def _paths(self, i):
         if self._angles is None:
             markers = [self._marker] * self._n
-            shown = np.ones(self._n, dtype=bool)
         else:
             # markers are authored pointing +y, so rotate by angle - 90
-            # degrees; NaN rotation = no orientation info: hide marker
-            # (and glyph)
-            shown = np.isfinite(self._screen[i])
+            # degrees (one without an angle is not drawn: any will do)
             markers = [transforms.Affine2D().rotate(a - np.pi / 2)
-                       .transform_path(self._marker) if ok else _EMPTY_PATH
-                       for a, ok in zip(self._screen[i], shown)]
-        if self._glyphs is None:
-            return markers
-        return [p for k, (m, ok) in enumerate(zip(markers, shown))
-                for p in (m, self._glyphs[k] if ok else _EMPTY_PATH)]
+                       .transform_path(self._marker)
+                       for a in np.nan_to_num(self._screen[i])]
+        return self._interleave(markers, self._glyphs)
 
     def _sizes(self, i):
         sizes = np.nan_to_num(self._s[i]) if self._s is not None else self._size
@@ -572,9 +651,8 @@ class AnimationScatter:
                 self._interleave(edges, ['none'] * self._n))
 
     def update(self, i, frames):
-        xy = frames.xy[i, self.sel]
         if self._mappable:
-            self.collection.set_offsets(xy)
+            self.collection.set_offsets(self._xy[i])
             if self._hue is not None:
                 self.collection.set_array(self._hue.values[i])
             if self._s is not None:
@@ -582,7 +660,7 @@ class AnimationScatter:
             return [self.collection]
         if self._angles is not None:
             self.collection.set_paths(self._paths(i))
-        self.collection.set_offsets(self._offsets(xy))
+        self.collection.set_offsets(self._offsets(i))
         if self._s is not None:
             self.collection.set_sizes(self._sizes(i))
         if self._hue is not None:
@@ -592,6 +670,14 @@ class AnimationScatter:
         return [self.collection]
 
 
+def _dict_key(spec, key):
+    """A frame key as the dict spells it: a dict made from numpy's times has
+    those instead of pandas' Timestamps and Timedeltas."""
+    if key not in spec and isinstance(key, (pd.Timestamp, pd.Timedelta)):
+        return key.to_numpy()
+    return key
+
+
 def _per_frame(spec, frames, i, default):
     """Resolve a per-frame spec: a callable ``(frames, i)``, a dict
     keyed by source frame id, or a constant used for every frame.
@@ -599,13 +685,52 @@ def _per_frame(spec, frames, i, default):
     if callable(spec):
         value = spec(frames, i)
     elif isinstance(spec, dict):
-        key = frames.frame_index[i]
-        if key not in spec and isinstance(key, (pd.Timestamp, pd.Timedelta)):
-            key = key.to_numpy()          # the dict has numpy's times
-        value = spec.get(key)
+        value = spec.get(_dict_key(spec, frames.frame_index[i]))
     else:
         return spec
     return default if value is None else value
+
+
+def _same_kind(key, other):
+    """Whether two frame keys can be put in order: numbers with numbers,
+    text with text, and tuples of the same length part by part."""
+    if isinstance(key, tuple) and isinstance(other, tuple):
+        return len(key) == len(other) and all(map(_same_kind, key, other))
+    if isinstance(key, tuple) or isinstance(other, tuple):
+        return False
+    try:
+        key < other
+    except TypeError:
+        return False
+    return True
+
+
+def _check_frame_keys(spec, frames, name):
+    """Raise for a dict whose keys are another kind of thing than the
+    frames, e.g. text for numbers: it would draw nothing without saying why.
+    The right kind may match nothing, as in a clip without a goal."""
+    if not isinstance(spec, dict) or not spec:
+        return
+    if any(_dict_key(spec, key) in spec for key in frames.frame_index):
+        return
+    key, given = frames.frame_index[0], next(iter(spec))
+    if not _same_kind(key, given):
+        raise ValueError(
+            f'{name} matched 0 of {frames.n_frames} frames; frames look like '
+            f'{key!r} ({type(key).__name__}) but the dict keys look like '
+            f'{given!r} ({type(given).__name__}).')
+
+
+def _check_shapes(spec, frames, name):
+    """The checks for what a layer draws: a dict must be keyed by frame, and
+    a list with one entry per frame is probably meant to be such a dict."""
+    _check_frame_keys(spec, frames, name)
+    if (isinstance(spec, (list, tuple, np.ndarray))
+            and 1 < len(spec) == frames.n_frames):
+        warnings.warn(
+            f'{name} has one entry for each of the {frames.n_frames} frames, '
+            'but a list is drawn whole in every frame. For a different one '
+            'per frame pass a dict: {source frame id: [entry]}.')
 
 
 def _vertex_lists(verts, what):
@@ -628,7 +753,8 @@ class AnimationLines:
     ----------
     groups : list, dict or callable, optional
         Polylines through ENTITIES, connected in the order given. A
-        static list of id-lists (e.g. the banks of a 4-4-2:
+        static list of id-lists, all drawn in every frame (e.g. the banks
+        of a 4-4-2:
         ``[['2', '3', '4', '5'], ['6', '7', '8', '9'], ['10', '11']]``);
         or, for membership that changes mid-clip, a dict
         ``{source frame id: list of id-lists}`` or a callable
@@ -667,6 +793,8 @@ class AnimationLines:
 
     def precompute(self, frames):
         self._pos = {e: k for k, e in enumerate(frames.entity_index)}
+        _check_shapes(self.groups, frames, 'groups=')
+        _check_shapes(self.segments, frames, 'segments=')
         # per-frame groups make this a frame-derived layer (membership
         # depends on every entity in the frame), so the per-frame work
         # runs once here and update() only indexes
@@ -683,6 +811,11 @@ class AnimationLines:
         return [self.collection]
 
     def _rows(self, group):
+        if not pd.api.types.is_list_like(group):
+            raise ValueError(
+                f'groups= takes a list of id-lists per frame, but {group!r} '
+                'is not a list; for one line wrap its ids in a second list, '
+                "like [['2', '3', '4']].")
         try:
             return [self._pos[e] for e in group]
         except KeyError as err:
@@ -738,7 +871,9 @@ class AnimationSurface:
         several pitches in one figure (see ``animate(ax=)``).
     **kwargs
         Forwarded to imshow: ``cmap``, ``norm`` (or ``vmin``/``vmax``),
-        ``alpha``, ``zorder``, ``interpolation``. Colour limits you
+        ``alpha``, ``interpolation``, ``zorder``. The default ``zorder``
+        of 0.7 is above the pitch's stripes and below its lines; a layer
+        with a lower one is hidden behind the surface. Colour limits you
         leave out span the whole clip. The axes aspect the pitch set is
         kept unless you pass ``aspect``. For contourf-style bands keep
         the values smooth and pass ``norm=BoundaryNorm(levels, 256)``
@@ -748,7 +883,7 @@ class AnimationSurface:
     Examples
     --------
     >>> AnimationSurface(values=control, extent=(-52.5, 52.5, -34, 34),
-    ...                  cmap='RdBu', alpha=0.5, zorder=0.7)
+    ...                  cmap='RdBu', alpha=0.5)
     """
 
     def __init__(self, values, extent, ax=None, **kwargs):
@@ -779,8 +914,9 @@ class AnimationSurface:
         self._mapped = _Mapped(self._vals, **_pop_cmap_kwargs(self._kwargs))
 
     def setup(self, ax, frames):
-        # imshow would otherwise reset the aspect the pitch set
-        kwargs = {'aspect': ax.get_aspect(), **self._kwargs}
+        # imshow would otherwise reset the aspect the pitch set, and draw the
+        # surface under the pitch's stripes and its shaded middle third
+        kwargs = {'aspect': ax.get_aspect(), 'zorder': 0.7, **self._kwargs}
         self.im = ax.imshow(self._vals[0], extent=self._extent,
                             origin='lower', cmap=self._mapped.cmap,
                             norm=self._mapped.norm, **kwargs)
@@ -813,10 +949,11 @@ class AnimationArrows:
         Draw on this axes instead of the one animate draws on — for
         several pitches in one figure (see ``animate(ax=)``).
     **kwargs
-        Forwarded to ``pitch.arrows``/quiver: ``color``, ``width`` (shaft
-        width in points, default 4), ``headwidth``, ``headlength``,
-        ``zorder``. Arrows are in data units (``scale=1``), so the tip
-        sits where the entity would be one second ahead.
+        Forwarded to ``pitch.arrows``/quiver: ``color`` (one, or one per
+        entity in the order of ``ids``), ``width`` (shaft width in
+        points, default 4), ``headwidth``, ``headlength``, ``zorder``.
+        Arrows are in data units (``scale=1``), so the tip sits where the
+        entity would be one second ahead.
 
     Examples
     --------
@@ -832,27 +969,28 @@ class AnimationArrows:
         self.kwargs = kwargs
 
     def precompute(self, frames):
-        self.sel = frames.select(self.ids)
-        U = frames.channel(self.u, self.sel)
-        V = frames.channel(self.v, self.sel)
+        sel = frames.select(self.ids)
+        self._xy = frames.positions(sel)
+        U = frames.channel(self.u, sel)
+        V = frames.channel(self.v, sel)
         if frames.swapped:                   # reflection across y = x
             U, V = V, U
         self._uv = np.stack([U, V], axis=-1)
 
     def setup(self, ax, frames):
-        xy = frames.xy[0, self.sel]
+        xy = self._xy[0]
         u, v = self._uv[0, :, 0], self._uv[0, :, 1]
         self.quiver = arrows(xy[:, 0], xy[:, 1], xy[:, 0] + u, xy[:, 1] + v,
                              ax=ax, **self.kwargs)
         return [self.quiver]
 
     def update(self, i, frames):
-        xy = frames.xy[i, self.sel]
+        xy = self._xy[i]
         self.quiver.set_offsets(xy)
         # Quiver computes angles from the positions it was created with
         # (XY), which set_offsets does not touch: refresh them so an
         # entity missing at frame 0 still gets its arrow later
-        self.quiver.XY = np.asarray(xy)
+        self.quiver.XY = xy
         self.quiver.set_UVC(self._uv[i, :, 0], self._uv[i, :, 1])
         return [self.quiver]
 
@@ -880,8 +1018,9 @@ class AnimationTrail:
     move segments. Trails grow in from nothing at the clip start, and
     again at each new play, period or match of a composite ``frame=``
     key (whenever a column before the last one changes, e.g. 'period' in
-    ``['period', 'frame']``). An absent entity's tail ages away naturally
-    instead of leaving a stub.
+    ``['period', 'frame']``), and where the frame numbers jump by ``length``
+    or more (clips cut from the same match). An absent entity's tail ages
+    away naturally instead of leaving a stub.
 
     Parameters
     ----------
@@ -940,7 +1079,8 @@ class AnimationTrail:
             if isinstance(kwargs.get(key), str):
                 self._lw = frames.channel(kwargs.pop(key), self.sel)
         self._kwargs = kwargs
-        self._starts = _play_starts(frames.frame_index)
+        self._xy = frames.positions(self.sel)
+        self._starts = _play_starts(frames.frame_index, self.length)
 
     def _window(self, values, i):
         """The last ``length`` frames of a (n_frames, ...) array, NaN
@@ -952,9 +1092,8 @@ class AnimationTrail:
             w = np.concatenate([pad, w], axis=0)
         return w
 
-    def _segments(self, frames, i):
-        # window first: selecting first would copy the whole clip each frame
-        w = self._window(frames.xy, i)[:, self.sel]
+    def _segments(self, i):
+        w = self._window(self._xy, i)
         segs = np.stack([w[:-1], w[1:]], axis=2)     # (n-1, ents, 2, 2)
         return segs.transpose(1, 0, 2, 3).reshape(-1, 2, 2)
 
@@ -970,7 +1109,7 @@ class AnimationTrail:
     def setup(self, ax, frames):
         from matplotlib.collections import LineCollection
         from matplotlib.colors import to_rgba
-        self._n_ent = int(self.sel.sum())
+        self._n_ent = len(self.sel)
         if np.ndim(self.alpha) == 0:
             self._ramp = np.linspace(0.0, self.alpha, self.length)[1:]
         else:
@@ -983,6 +1122,8 @@ class AnimationTrail:
         color = kwargs.pop('colors', self.color)
         if self._hue is not None:
             colors = self._colors(0)
+            # only read by a colorbar, as the colours are set directly
+            kwargs.update(cmap=self._hue.cmap, norm=self._hue.norm)
         else:                                # the ramp is built once
             base = to_rgba(plt.rcParams['lines.color'] if color is None
                            else color)
@@ -991,13 +1132,13 @@ class AnimationTrail:
                 (self._n_ent, 1))
         if self._lw is not None:
             kwargs['linewidths'] = np.nan_to_num(self._per_segment(self._lw, 0))
-        self.collection = LineCollection(self._segments(frames, 0),
-                                         colors=colors, **kwargs)
+        self.collection = LineCollection(self._segments(0), colors=colors,
+                                         **kwargs)
         ax.add_collection(self.collection, autolim=False)
         return [self.collection]
 
     def update(self, i, frames):
-        self.collection.set_segments(self._segments(frames, i))
+        self.collection.set_segments(self._segments(i))
         if self._hue is not None:
             self.collection.set_color(self._colors(i))
         if self._lw is not None:
@@ -1048,6 +1189,7 @@ class AnimationFollow:
 
     def precompute(self, frames):
         target = self.target
+        _check_frame_keys(target, frames, 'target=')
         if callable(target) or isinstance(target, dict):
             target = [_per_frame(target, frames, i, np.nan)
                       for i in range(frames.n_frames)]
@@ -1096,9 +1238,10 @@ class AnimationScoreboard:
         show nothing), or a callable ``(frames, i) -> str``.
     xy : tuple, default (0.02, 0.98)
         Position in axes fractions ((0, 0) = bottom left of the pitch
-        axes), top left by default. Keep it inside the axes: live
-        playback redraws only the axes area, so text outside it would
-        not update (``pad_top`` on the pitch makes room inside).
+        axes), top left by default. Give the pitch some room there with
+        ``pad_top`` (``Pitch(pad_top=5)``), or the touchline runs through
+        the text. Keep it inside the axes: live playback redraws only the
+        axes area, so text outside it would not update.
     ax : matplotlib.axes.Axes, optional
         Draw on this axes instead of the one animate draws on — for
         several pitches in one figure (see ``animate(ax=)``).
@@ -1119,6 +1262,7 @@ class AnimationScoreboard:
         self.kwargs = kwargs
 
     def precompute(self, frames):
+        _check_frame_keys(self.texts, frames, 'texts=')
         if (not callable(self.texts) and not isinstance(self.texts, (dict, str))
                 and len(self.texts) != frames.n_frames):
             raise ValueError(f'texts has {len(self.texts)} entries, the clip '
@@ -1174,15 +1318,14 @@ class AnimationHull:
 
     def setup(self, ax, frames):
         from matplotlib.collections import PolyCollection
-        self.sel = frames.select(self.ids)
-        self.collection = PolyCollection([self._verts(frames, 0)],
-                                         **self.kwargs)
+        self._xy = frames.positions(frames.select(self.ids))
+        self.collection = PolyCollection([self._verts(0)], **self.kwargs)
         ax.add_collection(self.collection, autolim=False)
         return [self.collection]
 
-    def _verts(self, frames, i):
+    def _verts(self, i):
         from scipy.spatial import ConvexHull, QhullError
-        xy = frames.xy[i, self.sel]
+        xy = self._xy[i]
         xy = xy[np.isfinite(xy).all(axis=1)]
         if len(xy) < 3:
             return np.empty((0, 2))
@@ -1192,7 +1335,7 @@ class AnimationHull:
             return np.empty((0, 2))
 
     def update(self, i, frames):
-        self.collection.set_verts([self._verts(frames, i)])
+        self.collection.set_verts([self._verts(i)])
         return [self.collection]
 
 
@@ -1209,8 +1352,9 @@ class AnimationPolygon:
     Parameters
     ----------
     polys : list, dict or callable
-        Lists of (n, 2) vertex arrays: a static list, a dict
-        ``{source frame id: list of arrays}``, or a callable
+        Lists of (n, 2) vertex arrays: a static list, all of it drawn in
+        every frame; for polygons that change, a dict
+        ``{source frame id: list of arrays}`` or a callable
         ``(frames, i)`` (resolved once up front).
     ax : matplotlib.axes.Axes, optional
         Draw on this axes instead of the one animate draws on — for
@@ -1222,7 +1366,7 @@ class AnimationPolygon:
     Examples
     --------
     >>> AnimationPolygon(polys=camera_footprints, facecolor='0.7',
-    ...                  alpha=0.3, zorder=0.5)
+    ...                  alpha=0.3, zorder=0.8)
     """
 
     def __init__(self, polys, ax=None, **kwargs):
@@ -1232,6 +1376,7 @@ class AnimationPolygon:
         self._cache = None
 
     def precompute(self, frames):
+        _check_shapes(self.polys, frames, 'polys=')
         if callable(self.polys) or isinstance(self.polys, dict):
             self._cache = [self._resolve(frames, i)
                            for i in range(frames.n_frames)]
@@ -1308,8 +1453,9 @@ class AnimationText:
         return ax.transData
 
     def setup(self, ax, frames):
-        self.sel = frames.select(self.ids)
-        labels = frames.attr('label', self.sel)
+        sel = frames.select(self.ids)
+        self._xy = frames.positions(sel)
+        labels = frames.attr('label', sel)
         if labels is None:
             raise ValueError('AnimationText needs label= passed to animate().')
         if self.vectorized:
@@ -1324,9 +1470,8 @@ class AnimationText:
                   **normalize_kwargs(self.kwargs, Text)}
         if self.dx or self.dy:
             kwargs['transform'] = self._offset_transform(ax)
-        self.texts = [ax.text(x, y, str(lab), **kwargs)
-                      for (x, y), lab in zip(frames.xy[0, self.sel], labels)]
-        return self.texts
+        self.texts = [ax.text(0, 0, str(lab), **kwargs) for lab in labels]
+        return self.update(0, frames)
 
     def _setup_paths(self, ax, frames, labels):
         from matplotlib.collections import PathCollection
@@ -1341,7 +1486,7 @@ class AnimationText:
         self.collection = PathCollection(
             paths, sizes=np.full(len(paths), (fontsize / 100) ** 2),
             facecolors=color, edgecolors='none',
-            offsets=frames.xy[0, self.sel],
+            offsets=self._xy[0],
             offset_transform=self._offset_transform(ax),
             transform=transforms.IdentityTransform(),
             **{'zorder': 3, **kwargs})        # Text's own zorder
@@ -1350,9 +1495,9 @@ class AnimationText:
 
     def update(self, i, frames):
         if self.vectorized:
-            self.collection.set_offsets(frames.xy[i, self.sel])
+            self.collection.set_offsets(self._xy[i])
             return [self.collection]
-        for text, (x, y) in zip(self.texts, frames.xy[i, self.sel]):
+        for text, (x, y) in zip(self.texts, self._xy[i]):
             if np.isfinite(x) and np.isfinite(y):
                 text.set_position((x, y))
                 text.set_visible(True)
@@ -1369,8 +1514,9 @@ class GifWriter(PillowWriter):
     because every frame shares the palette the file stores only the
     pixels that change between frames — 3-4x smaller than a palette
     per frame. The palette is built from a sample of frames across the
-    clip, so a colour that appears only briefly may land on its nearest
-    neighbour. Registered as ``'mplsoccer_gif'``, so
+    clip. The colours that cover most of it stay exact; one that appears
+    only briefly may land on its nearest neighbour. Registered as
+    ``'mplsoccer_gif'``, so
     ``anim.save('clip.gif', writer='mplsoccer_gif')`` takes the frame
     rate from the animation. GIF holds every frame in memory until the
     end; for long clips or the smallest files save an mp4 instead,
@@ -1384,7 +1530,8 @@ class GifWriter(PillowWriter):
         Frames per second of the file. When passing an instance, give
         the clip's rate yourself (the same ``fps`` as ``animate``);
         passing the name ``'mplsoccer_gif'`` to ``anim.save`` instead
-        uses the animation's rate.
+        uses the animation's rate. Above 50 some frames are left out,
+        because browsers slow down a GIF that changes faster than that.
     metadata : dict, optional
         Written to the file, e.g. ``{'title': 'Clip'}``. ``codec`` and
         ``bitrate`` are accepted for matplotlib compatibility but GIF
@@ -1403,7 +1550,8 @@ class GifWriter(PillowWriter):
         # onto the background: the quantised GIF has no alpha channel
         return False
 
-    def finish(self):
+    def _palette(self):
+        """One palette for the whole clip, as an image."""
         from PIL import Image
         step = max(1, len(self._frames) // self.palette_samples)
         sample = [frame.convert('RGB') for frame in self._frames[::step]]
@@ -1412,12 +1560,43 @@ class GifWriter(PillowWriter):
         for k, frame in enumerate(sample):
             sheet.paste(frame, (0, k * height))
         palette = sheet.quantize(colors=256, dither=Image.Dither.NONE)
-        self._frames = [frame.convert('RGB').quantize(palette=palette,
-                                                      dither=Image.Dither.NONE)
-                        for frame in self._frames]
+        # its entries are averages, which makes a white figure light grey, so
+        # keep the most common colours exact. Pillow looks a colour up in
+        # steps of 4, i.e. from the corner below it, so every entry that is
+        # as near to that corner has to become the colour too
+        entries = np.array(palette.getpalette()).reshape(-1, 3)
+        common = sorted(sheet.getcolors(sheet.width * sheet.height))[-16:]
+        for _, colour in common:               # the most common one last
+            above = np.array(colour) % 4
+            gap = ((entries - (colour - above)) ** 2).sum(axis=1)
+            entries[gap <= max(gap.min(), (above ** 2).sum())] = colour
+        palette.putpalette(entries.astype(np.uint8).tobytes())
+        return palette
+
+    def _timing(self):
+        """The positions of the frames to keep and the milliseconds each of
+        them shows. GIF counts in hundredths of a second: rounding when each
+        frame starts keeps the speed, rounding how long it shows would not."""
+        starts = np.arange(len(self._frames) + 1) * 100 / self.fps
+        starts = np.round(starts).astype(int)
+        # browsers show anything under 2 hundredths for 10 of them
+        keep = [0]
+        for k in range(1, len(self._frames)):
+            if starts[k] - starts[keep[-1]] >= 2:
+                keep.append(k)
+        shows = np.diff(starts[[*keep, -1]])
+        return keep, (np.maximum(shows, 2) * 10).tolist()
+
+    def finish(self):
+        from PIL import Image
+        palette = self._palette()
+        keep, durations = self._timing()
+        self._frames = [self._frames[k].convert('RGB')
+                        .quantize(palette=palette, dither=Image.Dither.NONE)
+                        for k in keep]
         self._frames[0].save(
             self.outfile, save_all=True, append_images=self._frames[1:],
-            duration=int(1000 / self.fps), loop=0, optimize=True)
+            duration=durations, loop=0, optimize=True)
 
 
 # ---------------------------------------------------------------- driver
@@ -1441,7 +1620,7 @@ def _build(pitch, data, frame, layers, x, y, ids, label, draw_kws, ax):
         raise ValueError('draw_kws= are for pitch.draw; with ax= the pitch '
                          'is already drawn.')
     else:
-        fig = ax.figure
+        fig = ax.figure.figure               # the whole one of a subfigure
     for layer in layers:                     # expensive, once, before setup
         pre = getattr(layer, 'precompute', None)
         if pre is not None:
@@ -1455,6 +1634,51 @@ def _build(pitch, data, frame, layers, x, y, ids, label, draw_kws, ax):
     for artist in artists:
         artist.set_in_layout(False)
     return fig, block, artists
+
+
+def _covered(artists):
+    """Whether anything that is not animated is drawn over the artists: the
+    pitch lines over a surface, a legend, a text, an inset."""
+    for ax in {artist.axes for artist in artists}:
+        area = ax.bbox.padded(-1)            # the axes next to it may touch
+        own = [artist for artist in artists if artist.axes is ax]
+        for parent, animated in ((ax, own), (ax.figure, [ax])):
+            children = sorted(parent.get_children(),
+                              key=lambda child: child.get_zorder())
+            # the ticks and the spines lie on the edge of the axes, where the
+            # artists end (and a pitch has no grid lines)
+            children = [child for child in children
+                        if child is not parent.patch and child.get_visible()
+                        and not isinstance(child, (Axis, Spine))]
+            first = next((k for k, child in enumerate(children)
+                          if child in animated), len(children))
+            for child in children[first:]:
+                if child in animated:
+                    continue
+                box = child.get_tightbbox()
+                # an artist without anything to draw, such as a title that
+                # is not set, has no box or an infinite one
+                if (box is not None and np.isfinite(box.extents).all()
+                        and box.overlaps(area)):
+                    return True
+    return False
+
+
+def _settle_layout(fig):
+    """Run the layout of a figure until its axes stay put. With a title each
+    run of the tight layout gets them only half of the way, so the pitch
+    would slide during the first frames."""
+    engine = fig.get_layout_engine()
+    if engine is None:
+        return
+    positions = None
+    for _ in range(50):                      # it takes about 20
+        engine.execute(fig)
+        previous = positions
+        positions = np.array([ax.get_position().bounds for ax in fig.axes])
+        if previous is not None and np.allclose(positions, previous,
+                                                rtol=0, atol=1e-7):
+            break
 
 
 def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
@@ -1504,8 +1728,8 @@ def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
         ``data.pivot(index=frame, columns=ids)``. A missing
         (frame, ids) pair is simply not drawn — substitutions, red
         cards, tracking gaps. A row without an id raises: name it first,
-        e.g. ``df['nflId'].fillna('ball')`` for the football in NFL Big
-        Data Bowl data. If omitted, rows are matched by ROW ORDER:
+        e.g. ``df['nflId'].astype(object).fillna('ball')`` for the football
+        in NFL Big Data Bowl data. If omitted, rows are matched by ROW ORDER:
         the dataframe must be sorted by frame, and every frame must
         have the same rows in the same order (entity ids are then the
         row positions 0, 1, 2, ...). Differing counts or unsorted
@@ -1544,10 +1768,10 @@ def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
         Whether live playback redraws only the animated artists over a
         cached background (fast) rather than the whole figure. Default:
         on, unless a layer moves the view (``AnimationFollow``), whose
-        cached background would go stale, or is drawn under the pitch
-        lines (a surface with a ``zorder`` below the pitch's
-        ``line_zorder``), which blitting would paint over. Saving and
-        the notebook player always render whole frames.
+        cached background would go stale, or something else is drawn
+        above a layer (the pitch lines above a surface, a legend, a
+        text), which blitting would paint over. Saving and the notebook
+        player always render whole frames.
 
     Returns
     -------
@@ -1607,17 +1831,37 @@ def animate(pitch, data, frame, layers, x='x', y='y', ids=None,
     # a layer holds the artists of its latest setup: keep copies, so that
     # reusing the layers in another animation leaves this one's in place
     layers = [copy.copy(layer) for layer in layers]
+
+    def _on_draw(event):
+        # blitting paints the artists over everything else, and a legend or
+        # a text may be added after animate() has returned
+        nonlocal blit
+        if blit and not fig.canvas.is_saving() and _covered(artists):
+            blit = False
+            _settle_layout(fig)
+
     if blit is None:
-        # blitting paints the artists over the finished background, so one
-        # that belongs under the pitch lines (a surface) would cover them
         blit = (all(getattr(layer, 'blit_safe', True) for layer in layers)
-                and all(artist.get_zorder() >= pitch.line_zorder
-                        for artist in artists))
+                and not _covered(artists))
+        fig.canvas.mpl_connect('draw_event', _on_draw)
+
+    def _init():
+        # whole frames follow, except when blitting: then the artists are
+        # drawn over the figure as it is, so the axes have to stay there
+        if not blit or fig.canvas.is_saving():
+            _settle_layout(fig)
+        return artists if blit else []
 
     def _update(i):
-        return [a for layer in layers for a in layer.update(i, block)]
+        changed = [a for layer in layers for a in layer.update(i, block)]
+        if blit:
+            return changed
+        # with nothing to blit matplotlib redraws the whole figure, which
+        # skips the artists that blitting has marked as animated
+        for artist in changed:
+            artist.set_animated(False)
+        return []
 
     anim = FuncAnimation(fig, _update, frames=block.n_frames,
-                         init_func=lambda: artists,
-                         interval=1000 / fps, blit=blit)
+                         init_func=_init, interval=1000 / fps, blit=blit)
     return fig, anim

@@ -40,7 +40,7 @@ clock = {f: f'{(f - 100) / 25:04.1f}s' for f in ball['frame_id']}
 
 ##############################################################################
 pitch = Pitch(pitch_type='skillcorner', pitch_length=105, pitch_width=68,
-              goal_type='line')
+              goal_type='line', pad_top=5)   # room for the clock
 fig, anim = animate(pitch, clip, frame='frame_id', x='x', y='y',
                     ids='player_id',
                     layers=[AnimationScatter(ids=home, s=200,
@@ -54,7 +54,8 @@ fig, anim = animate(pitch, clip, frame='frame_id', x='x', y='y',
                                              zorder=3),
                             AnimationScoreboard(texts=clock, xy=(0.02, 0.97),
                                                 va='top', fontweight='bold'),
-                            AnimationFollow(target=camera, width=WIDTH)])
+                            AnimationFollow(target=camera, width=WIDTH)],
+                    draw_kws={'figsize': (5, 7.5)})   # the window's shape
 plt.show()
 
 ##############################################################################

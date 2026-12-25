@@ -41,7 +41,7 @@ clock = {f: f'{(f - 100) / 25:04.1f}s' for f in df['frame_id'].unique()}
 clip = df[df.frame_id.between(100, 600)]
 
 pitch = Pitch(pitch_type='skillcorner', pitch_length=105, pitch_width=68,
-              goal_type='line')
+              goal_type='line', pad_top=5)   # room for the clock
 fig, anim = animate(pitch, clip, frame='frame_id', x='x', y='y',
                     ids='player_id', label=shirts,
                     layers=[AnimationHull(ids=home_out, facecolor='#d7191c',
@@ -64,7 +64,7 @@ fig, anim = animate(pitch, clip, frame='frame_id', x='x', y='y',
                             AnimationScatter(ids=['ball'], s=36,
                                              color='yellow', ec='black',
                                              zorder=3),
-                            AnimationScoreboard(texts=clock, xy=(0.02, 0.97),
+                            AnimationScoreboard(texts=clock, xy=(0.02, 0.99),
                                                 va='top',
                                                 fontweight='bold')])
 plt.show()
