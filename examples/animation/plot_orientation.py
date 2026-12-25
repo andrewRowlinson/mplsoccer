@@ -51,10 +51,9 @@ heading, _ = pitch.calculate_angle_and_distance(df['x'], df['y'],
 df['heading'] = np.where(np.hypot(u, v) > 0.7, heading, np.nan)
 df['heading'] = df.groupby('player_id')['heading'].ffill()
 # anyone yet to move (the keepers) faces the centre spot
-to_centre, _ = pitch.calculate_angle_and_distance(df['x'], df['y'],
-                                                  np.zeros(len(df)),
-                                                  np.zeros(len(df)),
-                                                  degrees=True)
+to_centre, _ = pitch.calculate_angle_and_distance(
+    df['x'], df['y'], np.full(len(df), pitch.dim.center_length),
+    np.full(len(df), pitch.dim.center_width), degrees=True)
 df['heading'] = df['heading'].fillna(pd.Series(to_centre, index=df.index))
 
 ##############################################################################
