@@ -6,12 +6,14 @@ import numpy as np
 import pandas as pd
 import pytest
 from matplotlib.animation import writers
+from matplotlib.colors import Normalize
 import matplotlib.pyplot as plt
 
 from mplsoccer import (Pitch, VerticalPitch, animate, AnimationScatter,
                        AnimationTrail, AnimationArrows, AnimationSurface,
                        AnimationText, AnimationFollow, AnimationScoreboard,
-                       GifWriter, halfcircle_marker)
+                       AnimationLines, AnimationPolygon, GifWriter,
+                       halfcircle_marker)
 from mplsoccer.animation import Frames
 
 N_FRAMES, N_ENT = 12, 4
@@ -127,11 +129,73 @@ def test_scatter_path_markers_are_normalised_like_string_markers(df):
     assert layer._marker.get_extents().width == pytest.approx(1.0)
 
 
+def _per_marker(values):
+    """A collection's colours, widths or sizes as one row per marker
+    (matplotlib has no rows for the colour 'none')."""
+    values = np.asarray(values)
+    if len(values) == 0:
+        return np.zeros((N_ENT, 4))
+    return np.broadcast_to(values, (N_ENT, *values.shape[1:]))
+
+
+@pytest.mark.parametrize('kwargs', [{'label': True}, {'rotation': 'o'}])
+@pytest.mark.parametrize('style', [
+    {'color': 'red', 'ec': 'none'},
+    {'fc': 'none', 'ec': 'red'},
+    {'color': 'red', 'fc': 'white'},           # hollow: color is the edge
+    {'hue': 'speed'},                          # edges follow the face
+    {'hue': 'speed', 'ec': 'black'},
+    {'hue': 'gaps', 'alpha': 0.5},             # no value: not drawn
+    {'color': ['r', 'g', 'b', 'k'], 'alpha': [0.2, 0.4, 0.6, 0.8]},
+    {'color': 'red', 'lw': [1, 2, 3, 4], 's': [10, 20, 30, 40]},
+    {'color': 'red', 'marker': 'x'}])
+def test_scatter_paths_resolve_styling_as_plain_markers_do(style, kwargs, df):
+    data = df.assign(gaps=df.speed.where(df.player != 'p0'))
+    plain, paths = run(Pitch(), data, [AnimationScatter(ids=IDS, **style),
+                                       AnimationScatter(ids=IDS, **style,
+                                                        **kwargs)])
+    step = 2 if 'label' in kwargs else 1       # a glyph follows each marker
+    for prop in ('facecolor', 'edgecolor', 'linewidth', 'sizes'):
+        expected = getattr(plain.collection, f'get_{prop}')()
+        drawn = getattr(paths.collection, f'get_{prop}')()[::step]
+        assert np.allclose(drawn, _per_marker(expected)), prop
+
+
+def test_scatter_alpha_applies_to_labels_too(df):
+    layer, = run(Pitch(), df, [AnimationScatter(ids=IDS, label=True,
+                                                color='red', alpha=0.5,
+                                                labelcolor='white')])
+    assert np.allclose(layer.collection.get_facecolor()[:2],
+                       [(1, 0, 0, 0.5), (1, 1, 1, 0.5)])
+
+
+@pytest.mark.parametrize('style', [{'lw': [1, 6]}, {'ec': ['red', 'blue']},
+                                   {'c': [1, 2]},
+                                   {'hue': 'speed', 'lw': [1, 6]}])
+def test_scatter_styles_a_player_missing_from_the_first_frame(style, df):
+    # two players, as matplotlib has a special case for three or four
+    late = df.copy()
+    late.loc[(late.player == 'p1') & (late.frame < 2),
+             ['x', 'y', 'speed']] = np.nan
+    expected, drawn = (run(Pitch(), data, [AnimationScatter(
+        ids=['p0', 'p1'], **style)])[0].collection for data in (df, late))
+    for prop in ('facecolor', 'edgecolor', 'linewidth'):
+        assert np.allclose(getattr(drawn, f'get_{prop}')(),
+                           getattr(expected, f'get_{prop}')()), prop
+
+
 def test_scatter_norm_and_vmin_conflict(df):
-    from matplotlib.colors import Normalize
     with pytest.raises(ValueError, match='norm='):
         run(Pitch(), df, [AnimationScatter(ids=IDS, hue='speed', vmin=0,
                                            norm=Normalize(0, 1))])
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'label': True}])
+def test_hue_limits_left_open_span_the_clip(kwargs, df):
+    layer, = run(Pitch(), df, [AnimationScatter(ids=IDS, hue='speed',
+                                                norm=Normalize(), **kwargs)])
+    assert layer._hue.norm.vmin == 0
+    assert layer._hue.norm.vmax == N_ENT - 1 + N_FRAMES - 1
 
 
 def test_missing_channel_lists_columns(df):
@@ -240,6 +304,18 @@ def test_layers_are_reusable(df):
     assert layer._s is not None
 
 
+def test_reusing_a_layer_leaves_the_first_animation_playing(df):
+    layer = AnimationScatter(ids=['p0'])
+    fig, first = animate(Pitch(), df, frame='frame', ids='player',
+                         layers=[layer])
+    first_collection = layer.collection
+    fig, second = animate(Pitch(), df, frame='frame', ids='player',
+                          layers=[layer])
+    first._draw_frame(5)
+    assert np.allclose(first_collection.get_offsets(), (35, 15))
+    assert np.allclose(layer.collection.get_offsets(), (20, 10))  # frame 0
+
+
 @pytest.mark.parametrize('pitch', [Pitch(), VerticalPitch()])
 def test_trail_channels(pitch, df):
     length = 5
@@ -278,6 +354,17 @@ def test_trail_constant_colour_unchanged(df):
     assert np.allclose(layer.collection.get_linewidths(), 2)
 
 
+def test_trail_restarts_at_each_play(df):
+    plays = pd.concat([df.assign(play=1), df.assign(play=2)])
+    trail = AnimationTrail(ids=['p0'], length=4)
+    fig, anim = animate(Pitch(), plays, frame=['play', 'frame'], ids='player',
+                        layers=[trail])
+    anim._draw_frame(N_FRAMES + 1)            # play 2, second frame
+    drawn = [segment.tolist() for segment in trail.collection.get_segments()
+             if len(segment) == 2]
+    assert drawn == [[[20, 10], [23, 11]]]    # nothing from play 1
+
+
 def test_arrows_match_pitch_arrows_and_survive_a_missing_first_frame(df):
     data = df.copy()
     data.loc[(data.player == 'p1') & (data.frame < 2), ['x', 'y']] = np.nan
@@ -299,6 +386,57 @@ def test_surface_keeps_the_pitch_aspect(cls, df):
         run(pitch, df, [AnimationSurface(values[:3], extent=(0, 100, 0, 100))])
 
 
+@pytest.mark.parametrize('kwargs, limits', [
+    ({}, (0, 11)),
+    ({'vmin': -5}, (-5, 11)),
+    ({'norm': 'log'}, (1, 11)),
+    ({'norm': Normalize(vmax=20)}, (0, 20))])
+def test_surface_limits_left_open_span_the_clip(kwargs, limits, df):
+    # the first frame is all zeros: limits from it alone show one colour
+    values = np.arange(N_FRAMES)[:, None, None] * np.ones((N_FRAMES, 8, 12))
+    layer, = run(Pitch(), df, [AnimationSurface(values, (0, 120, 0, 80),
+                                                **kwargs)])
+    assert layer.im.get_clim() == limits
+
+
+@pytest.mark.parametrize('as_callable', [False, True])
+def test_surface_does_not_draw_masked_cells(as_callable, df):
+    values = np.ma.masked_less(np.tile(np.arange(12.), (N_FRAMES, 8, 1)), 3)
+    layer, = run(Pitch(), df, [AnimationSurface(
+        (lambda frames, i: values[i]) if as_callable else values,
+        extent=(0, 120, 0, 80))])
+    assert np.array_equal(np.ma.getmaskarray(layer.im.get_array()),
+                          values.mask[-1])
+
+
+@pytest.mark.parametrize('line_zorder, zorder, blit', [
+    (0.9, 0.7, False), (0.9, 1, True), (2, 1, False)])
+def test_blitting_is_off_under_the_pitch_lines(line_zorder, zorder, blit, df):
+    # it would paint the surface over the lines that belong on top
+    fig, anim = animate(Pitch(line_zorder=line_zorder), df, frame='frame',
+                        ids='player', layers=[
+                            AnimationSurface(np.zeros((N_FRAMES, 8, 12)),
+                                             extent=(0, 120, 0, 80),
+                                             zorder=zorder),
+                            AnimationScatter(ids=IDS, zorder=3)])
+    assert anim._blit is blit
+
+
+@pytest.mark.parametrize('as_callable', [False, True])
+def test_none_draws_nothing_in_that_frame(as_callable, df):
+    def first_frame_only(value):
+        if as_callable:
+            return lambda frames, i: value if i == 0 else None
+        return {0: value, 1: None}
+    shape = [np.array([[20, 10], [80, 10], [80, 70]])]
+    layers = [AnimationPolygon(first_frame_only(shape)),
+              AnimationLines(segments=first_frame_only(shape)),
+              AnimationLines(groups=first_frame_only([['p0', 'p1']]))]
+    for frame, n_drawn in ((0, 1), (1, 0)):
+        for layer in run(Pitch(), df, layers, frames=[frame]):
+            assert len(layer.collection.get_paths()) == n_drawn
+
+
 def test_follow_turns_blitting_off(df):
     fig, anim = animate(Pitch(), df, frame='frame', ids='player',
                         layers=[AnimationScatter(ids=IDS)])
@@ -310,6 +448,19 @@ def test_follow_turns_blitting_off(df):
     assert not anim._blit
 
 
+@pytest.mark.parametrize('form', [
+    np.array, lambda target: dict(enumerate(target)),
+    lambda target: lambda frames, i: target[i]])
+def test_follow_without_a_target_waits_or_stays(form, df):
+    target = [None, np.nan, 40, 42, None] + [50] * (N_FRAMES - 5)
+    fig, anim = animate(Pitch(), df, frame='frame', ids='player',
+                        layers=[AnimationFollow(form(target), width=20)])
+    # it waits at 40 and stays at 42; the last frame 0 is a replay
+    for frame, centre in ((0, 40), (2, 40), (4, 42), (11, 50), (0, 40)):
+        anim._draw_frame(frame)
+        assert fig.axes[0].get_xlim() == (centre - 10, centre + 10)
+
+
 def test_scoreboard_default_sits_inside_the_axes(df):
     layer, = run(Pitch(), df, [AnimationScoreboard(texts='clock')])
     ax = layer.text.axes
@@ -317,28 +468,38 @@ def test_scoreboard_default_sits_inside_the_axes(df):
     assert ax.bbox.contains(*layer.text.get_window_extent().p1)
 
 
+@pytest.mark.parametrize('kwargs', [
+    {'ha': 'right', 'va': 'bottom'},
+    {'horizontalalignment': 'right', 'verticalalignment': 'bottom'}])
+def test_text_alignment_takes_either_spelling(kwargs, df):
+    board, names = run(Pitch(), df, [AnimationScoreboard('clock', **kwargs),
+                                     AnimationText(ids=IDS, **kwargs)])
+    for text in (board.text, *names.texts):
+        assert (text.get_ha(), text.get_va()) == ('right', 'bottom')
+
+
 def test_gif_writer_is_registered_and_composites_alpha():
     assert writers['mplsoccer_gif'] is GifWriter
     assert not GifWriter()._supports_transparency()
 
 
-def test_gif_writer_is_smaller_and_takes_the_animation_fps(df, tmp_path):
-    from matplotlib.animation import PillowWriter
+def test_gif_writer_shares_one_palette_and_takes_the_animation_fps(df, tmp_path):
     from PIL import Image
-    pitch = Pitch(pitch_color='grass', stripe=True)
-    layers = [AnimationScatter(ids=IDS, color='red')]
-    fig, anim = animate(pitch, df, frame='frame', ids='player', fps=20,
-                        layers=layers)
-    anim.save(tmp_path / 'ours.gif', writer='mplsoccer_gif', dpi=40)
-    fig, anim = animate(pitch, df, frame='frame', ids='player', fps=20,
-                        layers=layers)
-    anim.save(tmp_path / 'pillow.gif', writer=PillowWriter(fps=20), dpi=40)
-    # one shared palette lets Pillow store only the changed pixels
-    assert (tmp_path / 'ours.gif').stat().st_size < \
-        0.5 * (tmp_path / 'pillow.gif').stat().st_size
-    with Image.open(tmp_path / 'ours.gif') as im:
+    # large markers that change colour on grass: a palette per frame would
+    # put well over 256 colours in the file
+    fig, anim = animate(Pitch(pitch_color='grass', stripe=True), df,
+                        frame='frame', ids='player', fps=20,
+                        layers=[AnimationScatter(ids=IDS, hue='speed', s=2000)])
+    anim.save(tmp_path / 'clip.gif', writer='mplsoccer_gif', dpi=40)
+    colours = set()
+    with Image.open(tmp_path / 'clip.gif') as im:
         assert im.n_frames == N_FRAMES
         assert im.info['duration'] == 50          # 1000 / fps
+        for k in range(im.n_frames):
+            im.seek(k)
+            colours |= {colour for _, colour
+                        in im.convert('RGB').getcolors(maxcolors=1 << 24)}
+    assert len(colours) <= 256
 
 
 def test_row_order_mode_requires_frame_sorted_rows(df):
@@ -367,9 +528,49 @@ def test_composite_frame_key_and_single_column_list(df):
     assert block.frame_index[0] == 0          # scalar keys, not 1-tuples
 
 
+@pytest.mark.parametrize('frame', ['frame', ['period', 'frame']])
+def test_missing_frame_keys_raise(frame, df):
+    data = df.assign(period=1, frame=df.frame.where(df.frame != 3))
+    with pytest.raises(ValueError, match='missing values'):
+        Frames.from_columns(data, frame, 'x', 'y', ids='player')
+
+
+@pytest.mark.parametrize('start', [pd.Timestamp('2026-01-01'), pd.Timedelta(0)])
+def test_dicts_are_looked_up_by_time_keys(start, df):
+    data = df.assign(frame=start + pd.to_timedelta(df.frame, unit='s'))
+    texts = df.frame.astype(str)
+    layers = run(Pitch(), data, [
+        AnimationScoreboard(dict(zip(data.frame, texts))),
+        AnimationScoreboard(dict(zip(data.frame.to_numpy(), texts)))])
+    assert [layer.text.get_text() for layer in layers] == ['11', '11']
+    # from numpy 2.2 its time scalars are found too, so check the type
+    block = Frames.from_columns(data, 'frame', 'x', 'y', ids='player')
+    assert isinstance(block.frame_index[0], type(start))
+
+
+@pytest.mark.parametrize('ids', [IDS, [101., 102., 103., 104.]])
+def test_rows_without_an_id_raise(ids, df):
+    # they would be drawn as the last entity
+    data = df.assign(player=df.player.map(dict(zip(IDS, ids))))
+    data.loc[data.player == ids[1], 'player'] = np.nan
+    with pytest.raises(ValueError, match=f'{N_FRAMES} rows have no id'):
+        Frames.from_columns(data, 'frame', 'x', 'y', ids='player')
+
+
+def test_layer_ids_can_mix_numbers_and_strings(df):
+    # NFL ids are numbers and the football has none until it is filled in
+    nfl_ids = df.player.map({'p0': 101., 'p1': 102., 'p2': 103.}).fillna('ball')
+    block = Frames.from_columns(df.assign(player=nfl_ids), 'frame', 'x', 'y',
+                                ids='player')
+    assert block.select([101, 'ball']).tolist() == [True, False, False, True]
+    assert block.select('ball').tolist() == [False, False, False, True]
+
+
 def test_ids_matching_no_entity_raise(df):
     with pytest.raises(ValueError, match='matched 0 of'):
         run(Pitch(), df, [AnimationScatter(ids=[0, 1])])
+    with pytest.raises(ValueError, match='ids are empty'):
+        run(Pitch(), df, [AnimationScatter(ids=[])])
 
 
 def test_animate_onto_existing_axes_per_layer(df):
