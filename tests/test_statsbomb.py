@@ -1,8 +1,8 @@
-""" Test the StatsBomb match parsing without the network."""
+""" Test the StatsBomb parsing without the network."""
 
 import pandas as pd
 
-from mplsoccer.soccer.statsbomb import _match_dataframe
+from mplsoccer.soccer.statsbomb import _match_dataframe, flatten_event
 
 
 def _match(match_id, match_date, kick_off):
@@ -35,3 +35,25 @@ def test_match_dataframe_kick_off():
                            _match(2, '2005-05-26', '20:00:00.000')])
     assert df['kick_off'].tolist() == [pd.Timestamp('2005-05-25 19:45:00'),
                                        pd.Timestamp('2005-05-26 20:00:00')]
+
+
+def test_events_without_formation():
+    """ A match excerpt can contain passes without a Starting XI or Tactical Shift. """
+    rows = [{'id': 'pass', 'index': 1, 'period': 2, 'timestamp': '00:01:02.000',
+             'type': {'id': 30, 'name': 'Pass'}, 'location': [60, 40],
+             'pass': {'end_location': [75, 30]}}]
+    events, _, _, tactics = flatten_event(rows, match_id=1)
+    assert events.loc[0, 'type_name'] == 'Pass'
+    assert events.loc[0, 'end_x'] == 75
+    assert tactics.empty
+
+
+def test_events_with_formation():
+    """ Retain formation strings and missing values when tactics are present. """
+    rows = [{'id': 'lineup', 'index': 1, 'period': 1, 'timestamp': '00:00:00.000',
+             'type': {'id': 35, 'name': 'Starting XI'}, 'tactics': {'formation': 433}},
+            {'id': 'pass', 'index': 2, 'period': 1, 'timestamp': '00:00:01.000',
+             'type': {'id': 30, 'name': 'Pass'}}]
+    events, _, _, _ = flatten_event(rows, match_id=1)
+    assert events.loc[0, 'tactics_formation'] == '433'
+    assert pd.isna(events.loc[1, 'tactics_formation'])

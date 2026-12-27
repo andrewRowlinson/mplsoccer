@@ -505,11 +505,12 @@ def _event_dataframe(data):
     if df.empty:
         return None
     # tactics_formation from float to string
-    mask = df['tactics_formation'].notnull()
-    tactics = df.loc[mask, 'tactics_formation'].astype(int).astype(str)
-    df['tactics_formation'] = df['tactics_formation'].astype(str)
-    df.loc[mask, 'tactics_formation'] = tactics
-    df.loc[~mask, 'tactics_formation'] = None
+    if 'tactics_formation' in df.columns:
+        mask = df['tactics_formation'].notnull()
+        tactics = df.loc[mask, 'tactics_formation'].astype(int).astype(str)
+        df['tactics_formation'] = df['tactics_formation'].astype(str)
+        df.loc[mask, 'tactics_formation'] = tactics
+        df.loc[~mask, 'tactics_formation'] = None
     df['timestamp'] = pd.to_datetime(df['timestamp']).dt.time
     df.sort_values(['period', 'timestamp', 'index'], inplace=True)
     df.reset_index(drop=True, inplace=True)
